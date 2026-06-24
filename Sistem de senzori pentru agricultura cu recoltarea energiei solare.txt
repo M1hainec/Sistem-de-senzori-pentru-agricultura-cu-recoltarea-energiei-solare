@@ -4,9 +4,9 @@
 
 // Token-urile unice de identificare transmise de platforma Blynk IoT
 // pentru a asigura rutarea corectă a datelor între hardware și tabloul de bord.
-#define BLYNK_TEMPLATE_ID "TMPL4vt_HDZ1g"
+#define BLYNK_TEMPLATE_ID " "
 #define BLYNK_TEMPLATE_NAME "licență "
-#define BLYNK_AUTH_TOKEN "TqYcI5DC3eMOsIdefdF44U6ZHeiRGaNn"
+#define BLYNK_AUTH_TOKEN " "
 
 // Directives pentru importul bibliotecilor software necesare proiectului:
 #include <Wire.h>               // Gestionarea protocolului de comunicație I2C (OLED și BH1750)
@@ -33,8 +33,8 @@
 #define BUTTON_RIGHT 12   // Pinul digital 12: intrare pentru butonul de navigare dreapta
 
 // Instanțierea obiectelor pe baza claselor din biblioteci
-char ssid[] = "TP-Link_7B24"; // SSID-ul rețelei wireless locale
-char pass[] = "85536692";    // Parola de acces pentru rețeaua wireless
+char ssid[] = " "; // SSID-ul rețelei wireless locale
+char pass[] = " ";    // Parola de acces pentru rețeaua wireless
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1); // Instanță ecran OLED
 BH1750 lightMeter;                                                // Instanță senzor de lumină
