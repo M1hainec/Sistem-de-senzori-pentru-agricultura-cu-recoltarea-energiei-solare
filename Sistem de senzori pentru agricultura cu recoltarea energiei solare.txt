@@ -1,0 +1,315 @@
+// =========================================================================
+// 1. CONFIGURĂRI INIȚIALE ȘI CONEXIUNE CLOUD BLYNK
+// =========================================================================
+
+// Token-urile unice de identificare transmise de platforma Blynk IoT
+// pentru a asigura rutarea corectă a datelor între hardware și tabloul de bord.
+#define BLYNK_TEMPLATE_ID "TMPL4vt_HDZ1g"
+#define BLYNK_TEMPLATE_NAME "licență "
+#define BLYNK_AUTH_TOKEN "TqYcI5DC3eMOsIdefdF44U6ZHeiRGaNn"
+
+// Directives pentru importul bibliotecilor software necesare proiectului:
+#include <Wire.h>               // Gestionarea protocolului de comunicație I2C (OLED și BH1750)
+#include <Adafruit_GFX.h>       // Biblioteca de nucleu pentru funcții grafice avansate
+#include <Adafruit_SSD1306.h>   // Driver-ul dedicat pentru controlul ecranului OLED
+#include <BH1750.h>             // Biblioteca senzorului digital de intensitate luminoasă
+#include <DHT.h>                // Biblioteca senzorului de temperatură și umiditate aer
+#include <WiFi.h>               // Gestionarea stivei TCP/IP și a conexiunii la rețeaua locală Wi-Fi
+#include <WiFiClient.h>         // Client Wi-Fi necesar pentru trimiterea pachetelor de date
+#include <BlynkSimpleEsp32.h>   // Biblioteca ce integrează arhitectura ESP32 cu ecosistemul Blynk
+
+// Definirea dimensiunilor fizice ale display-ului OLED (în pixeli)
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+// Maparea pinilor hardware ai plăcii de dezvoltare ESP32
+#define DHTPIN 13          // Pinul digital 13: intrare de date pentru senzorul DHT11
+#define DHTTYPE DHT11      // Specificarea modelului exact de senzor DHT (DHT11)
+#define SOIL_PIN 34        // Pinul analogic 34: citirea tensiunii de la senzorul de sol
+#define BATTERY_PIN 35    // Pinul analogic 35: intrare pentru divizorul de tensiune al bateriei
+#define RELAY_PIN 27      // Pinul digital 25: ieșire pentru comanda bobinei releului (Pompa)
+
+#define BUTTON_LEFT 14    // Pinul digital 14: intrare pentru butonul de navigare stânga
+#define BUTTON_RIGHT 12   // Pinul digital 12: intrare pentru butonul de navigare dreapta
+
+// Instanțierea obiectelor pe baza claselor din biblioteci
+char ssid[] = "TP-Link_7B24"; // SSID-ul rețelei wireless locale
+char pass[] = "85536692";    // Parola de acces pentru rețeaua wireless
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1); // Instanță ecran OLED
+BH1750 lightMeter;                                                // Instanță senzor de lumină
+DHT dht(DHTPIN, DHTTYPE);                                         // Instanță senzor climat de aer
+
+// Instanțierea variabilelor globale de control pentru meniu și timeout
+int pagina = 0;                            // Monitorizează ecranul curent afișat (0=Home, 1=Aer, 2=Sfat, 3=Sol)
+const int TOTAL_PAGINI = 4;                // Numărul total de ecrane din structura meniului
+unsigned long timpUltimaApasare = 0;       // Stochează timpul ultimei interacțiuni în milisecunde
+const unsigned long TIMEOUT_MENIU = 40000; // Intervalul de inactivitate (40 sec) după care se revine la Home
+
+bool starePompa = false; // Variabilă booleană ce reține statusul pompei (false = oprită, true = pornită)
+
+BlynkTimer timer; // Obiect software pentru planificarea execuției periodice a funcțiilor (non-blocking)
+
+// =========================================================================
+// 2. LOGICĂ ȘI FORMULE MATEMATICE - MANAGEMENT ENERGIE
+// =========================================================================
+
+// Funcție pentru eșantionarea și calcularea tensiunii electrice a bateriei
+float citesteTensiuneBaterie() {
+  unsigned long suma_bat = 0;
+  // Buclă de filtrare digitală: se iau 15 probe pentru a elimina zgomotul electromagnetic parazit
+  for(int i=0; i<15; i++) { 
+    suma_bat += analogRead(BATTERY_PIN); 
+    delay(2); 
+  }
+  float val_raw = suma_bat / 15.0; // Calcularea mediei aritmetice a probelor brute (0 - 4095)
+  
+  // Convertim valoarea brută în tensiune reală (0V - 3.3V la pin)
+  // Înmulțirea cu 2.0 compensează atenuarea divizorului hardware format din cele două rezistențe egale
+  float tensiune = (val_raw / 4095.0) * 3.3 * 2.0; 
+  
+  // Calibrare software: compensarea căderii de tensiune pe componentele de protecție ale TP4056
+  if (tensiune > 1.0) {
+    tensiune += 0.12; 
+  } else {
+    tensiune = 0.0;
+  }
+  return tensiune;
+}
+
+// Transformarea liniară a tensiunii în procente (0% - 100%)
+int calculeazaProcentBaterie(float tensiune) {
+  if (tensiune < 3.5) return 0;   // 3.5V reprezintă pragul de descărcare critică pentru celula Li-Ion
+  if (tensiune > 4.2) return 100; // 4.2V reprezintă pragul de încărcare maximă (baterie plină)
+  
+  // Interpolare liniară matematică bazată pe plaja utilă a bateriei
+  float procent = ((tensiune - 3.5) / (4.2 - 3.5)) * 100.0;
+  return (int)constrain(procent, 0, 100); // Forțarea încadrării stricte între intervalul 0 și 100
+}
+
+// =========================================================================
+// 3. ROUTING DATE CLOUD (TRANSMISIE IOT VIRTUAL PINS)
+// =========================================================================
+
+// Funcție apelată periodic de către BlynkTimer pentru împingerea datelor în server
+void trimiteDateInCloud() {
+  if (WiFi.status() == WL_CONNECTED) { // Verificare securizată a stării conexiunii wireless
+    float lux = lightMeter.readLightLevel();
+    float temp = dht.readTemperature();
+    float umid_aer = dht.readHumidity();
+    
+    // Filtrare rapidă a citirilor senzorului de sol
+    long suma_soil = 0;
+    for(int i=0; i<5; i++) { suma_soil += analogRead(SOIL_PIN); delay(10); }
+    int soil_raw = suma_soil / 5;
+
+    float v_bat = citesteTensiuneBaterie();
+    int procent_baterie = calculeazaProcentBaterie(v_bat);
+
+    // Alocarea datelor pe pinii virtuali (V0 - V5) mapați în aplicația mobilă/web Blynk
+    Blynk.virtualWrite(V0, (int)lux);                        
+    if (!isnan(temp)) Blynk.virtualWrite(V1, temp);          // Mecanism de siguranță: transmite doar dacă valoarea este validă
+    if (!isnan(umid_aer)) Blynk.virtualWrite(V2, umid_aer);  // Previne blocarea graficelor în caz de eroare senzor (NaN)
+    Blynk.virtualWrite(V3, soil_raw);   
+    Blynk.virtualWrite(V4, procent_baterie); 
+    Blynk.virtualWrite(V5, starePompa ? 1 : 0); // Sincronizarea stării pompei în cloud (0 = Oprit, 1 = Pornit)
+  }
+}
+
+// =========================================================================
+// 4. INIȚIALIZARE HARDWARE (SETUP)
+// =========================================================================
+
+void setup() {
+  Serial.begin(115200); // Inițializarea terminalului serial pentru depanare la viteza de 115200 baud
+  Wire.begin(21, 22);   // Configurarea magistralei I2C pe pinii SDA (21) și SCL (22)
+
+  // Configurarea pinilor pentru butoane cu rezistențe interne de Pull-Up active
+  // Starea implicită este HIGH (3.3V). La apăsare, circuitul se închide la GND și devine LOW (0V).
+  pinMode(BUTTON_LEFT, INPUT_PULLUP);
+  pinMode(BUTTON_RIGHT, INPUT_PULLUP);
+  pinMode(BATTERY_PIN, INPUT); 
+  
+  // Configurarea pinului de comandă al releului ca ieșire digitală
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, HIGH); // Starea inițială HIGH asigură blocarea releului la pornirea plăcii
+
+  // Configurarea atenuării ADC la 11dB, extinzând plaja de citire de la 0V la 3.3V
+  analogSetAttenuation(ADC_11db); 
+
+  // Inițializarea ecranului OLED la adresa I2C standard (0x3C)
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) { for(;;); } // Blocare de siguranță dacă ecranul lipsește
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 10);
+  display.println("=== SISTEM IoT ===");
+  display.println("\nConectare Wi-Fi...");
+  display.display(); 
+  
+  // Activarea senzorilor în modurile lor native de înaltă rezoluție
+  lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE);
+  dht.begin();
+  
+  // Inițierea conexiunilor de rețea și cloud
+  WiFi.begin(ssid, pass);
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  
+  // Atașarea funcției de trimitere date la planificatorul software (se execută la fiecare 2000 ms)
+  timer.setInterval(2000L, trimiteDateInCloud);
+  timpUltimaApasare = millis(); // Inițializarea variabilei de timp cu valoarea curentă a ceasului intern
+}
+
+// =========================================================================
+// 5. EXECUȚIE ÎN TIMP REAL (LOOP PRINCIPAL)
+// =========================================================================
+
+void loop() {
+  if (WiFi.status() == WL_CONNECTED) { Blynk.run(); } // Menține activă conexiunea și rulează procesele Blynk Cloud
+  timer.run();                                        // Rulează planificatorul BlynkTimer
+
+  unsigned long timpCurent = millis(); // Capturarea timpului de funcționare curent al procesorului
+
+  // --- LOGICĂ INTERFAȚĂ: GESTIONARE BUTOANE (DEBOUNCING ȘI MENIU ÎNCHIS) ---
+  if (digitalRead(BUTTON_LEFT) == LOW) { // Detecția apăsării butonului Stânga (Tranziție în LOW)
+    if (pagina == 0) pagina = 1; 
+    else { pagina--; if (pagina < 1) pagina = 3; } // Buclă circulară inversă între paginile secundare
+    timpUltimaApasare = timpCurent; // Resetarea cronometrului de inactivitate
+    delay(250); // Debouncing software: previne citirile false cauzate de contactul mecanic instabil
+  }
+  
+  if (digitalRead(BUTTON_RIGHT) == LOW) { // Detecția apăsării butonului Dreapta
+    if (pagina == 0) pagina = 1; 
+    else { pagina++; if (pagina >= TOTAL_PAGINI) pagina = 1; } // Buclă circulară înainte între paginile 1, 2 și 3
+    timpUltimaApasare = timpCurent; 
+    delay(250); 
+  }
+
+  // --- REVENIRE AUTOMATĂ LA HOME (TIMEOUT AUTOMAT) ---
+  if (pagina != 0 && (timpCurent - timpUltimaApasare >= TIMEOUT_MENIU)) {
+    pagina = 0; // Readucerea ecranului pe pagina principală în caz de abandon
+  }
+
+  // Colectarea datelor locale proaspete pentru împrospătarea cadrelor grafice pe OLED
+  float lux = lightMeter.readLightLevel();
+  float temp = dht.readTemperature();
+  float umid_aer = dht.readHumidity();
+  
+  long suma_soil = 0;
+  for(int i=0; i<3; i++) { suma_soil += analogRead(SOIL_PIN); delay(5); }
+  int soil_raw = suma_soil / 3;
+
+  // --- ALGORITM DE AUTOMATIZARE ȘI COMANDA POMPEI (HISTEREZIS HARDWARE) ---
+  if (soil_raw > 2500) {
+      starePompa = true;
+      digitalWrite(RELAY_PIN, LOW); // Logica Releului: aducerea pinului în LOW închide contactul (Pornit)
+  }
+  else {
+      starePompa = false;
+      digitalWrite(RELAY_PIN, HIGH); // Aducerea pinului în HIGH deschide contactul (Oprit)
+  }
+
+  // GOLIREA BUFFER-ULUI GRAFIC PENTRU REDESENARE CADRU NOU
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+
+  // ==================== GENERARE ECRAN 0: ACASĂ ====================
+  if (pagina == 0) {
+    display.println("====== STATIE =======");
+    display.println("== DE MONITORIZARE ==");
+    display.println("\n     Navigati </>\n folosind butoanele");
+    display.println("\n---------------------");
+    if (WiFi.status() == WL_CONNECTED) display.print("  Cloud IoT: ONLINE");
+    else display.print("  Cloud IoT: RETRY  ");
+  } 
+  // ==================== GENERARE ECRAN 1: PARAMETRI CLIMATICI AER ====================
+  else if (pagina == 1) {
+    display.println("=== MONITOARE AER ===");
+    display.setCursor(4, 16); display.print("TEMP");
+    display.setCursor(4, 26);
+    if (isnan(temp)) display.print("--");
+    else { 
+      display.print((int)temp); display.print("C"); 
+      display.setCursor(4, 38);
+      // Evaluarea calitativă a temperaturii prin structuri condiționale decizionale
+      if (temp < 18) display.print("RECE"); else if (temp <= 27) display.print("OPT."); else display.print("CALD");
+    }
+    // Desenarea grafică a barei verticale de progres pentru Temperatură
+    display.drawRect(42, 16, 12, 42, SSD1306_WHITE); // Conturul barei
+    if (!isnan(temp)) {
+      int t_limitata = constrain((int)temp, 0, 50); 
+      int inaltime_bara = map(t_limitata, 0, 50, 0, 38); // Maparea valorii pe înălțimea în pixeli a barei
+      display.fillRect(44, 56 - inaltime_bara, 8, inaltime_bara, SSD1306_WHITE); // Umplerea dinamică
+    }
+    
+    display.setCursor(68, 16); display.print("UMID");
+    display.setCursor(68, 26);
+    if (isnan(umid_aer)) display.print("--");
+    else { 
+      display.print((int)umid_aer); display.print("%"); 
+      display.setCursor(68, 38);
+      if (umid_aer < 40) display.print("JOAS."); else if (umid_aer <= 70) display.print("MED."); else display.print("RIDI."); 
+    }
+    // Desenarea grafică a barei verticale de progres pentru Umiditate Aer
+    display.drawRect(110, 16, 12, 42, SSD1306_WHITE);
+    if (!isnan(umid_aer)) {
+      int u_limitata = constrain((int)umid_aer, 0, 100); 
+      int inaltime_bara = map(u_limitata, 0, 100, 0, 38);
+      display.fillRect(112, 56 - inaltime_bara, 8, inaltime_bara, SSD1306_WHITE);
+    }
+    display.setCursor(112, 4); 
+  } 
+  // ==================== GENERARE ECRAN 2: EXTRACȚIE INFORMAȚII ȘI ALGORITM DE DECIZIE AL SISTEMULUI ====================
+  else if (pagina == 3) {
+    display.println("=== STATUS & SFAT ===");
+    
+    display.setCursor(4, 16);
+    display.print("POMPA: ");
+    if (starePompa) display.print("PORNITA");
+    else display.print("OPRITA ");
+    
+    display.setCursor(4, 32);
+    display.print("RECOMANDARE MEDIU:");
+    
+    display.setCursor(4, 46);
+    // Algoritm decizional multi-criteriu (Fuziune senzorială rudimentară)
+    // Dacă lumina este extremă sau temperatura depășește zona de confort, sistemul ia o decizie critică
+    if (lux > 800 || temp > 27.0 || (temp > 25.0 && umid_aer < 40.0)) {
+      display.print("-> NECESITA UMBRA!");
+    } 
+    else if (lux < 150 && temp < 20.0) {
+      display.print("-> NECESITA SOARE!");
+    } 
+    else {
+      display.print("-> MEDIU OPTIM OK");
+    }
+    
+    display.setCursor(112, 16); 
+  }
+  // ==================== GENERARE ECRAN 3: ANALIZĂ SOL ȘI MEDIU (GRAFICE) ====================
+  else if (pagina == 2) {
+    display.println("=== MEDIU SI SOL ===");
+    display.setCursor(4, 16); display.print("LUMI");
+    display.setCursor(4, 28); if (lux < 150) display.print("JOAS."); else if (lux <= 800) display.print("MED."); else display.print("RIDI."); 
+    display.drawRect(42, 16, 12, 42, SSD1306_WHITE);
+    int lux_limitat = constrain((int)lux, 0, 1500); 
+    int inaltime_lux = map(lux_limitat, 0, 1500, 0, 38);
+    display.fillRect(44, 56 - inaltime_lux, 8, inaltime_lux, SSD1306_WHITE);
+
+    display.setCursor(68, 16); display.print("U.SOL");
+    display.setCursor(68, 28); if(soil_raw > 2500) display.print("USCAT"); else if(soil_raw > 1800) display.print("OPTIM"); else display.print("UMED");
+    display.drawRect(110, 16, 12, 42, SSD1306_WHITE);
+    // Notă tehnică: Senzorul capacitiv indică o valoare mare când e uscat și mică când e umed. 
+    // Parametrii din funcția map() sunt inversați intenționat (2900, 1200) pentru a forța bara grafică să crească proporțional cu umiditatea reală.
+    int soil_limitat = constrain(soil_raw, 1200, 2900); 
+    int inaltime_sol = map(soil_limitat, 2900, 1200, 0, 38);
+    display.fillRect(112, 56 - inaltime_sol, 8, inaltime_sol, SSD1306_WHITE);
+
+    display.setCursor(112, 4); 
+  }
+
+  // TRIMITEREA ÎNTREGULUI CONȚINUT CONFIGURAT CĂTRE MATRICEA FIZICĂ A ECRANULUI
+  display.display();
+  delay(20); // Mică pauză de relaxare a microcontrolerului pentru stabilizarea buclei principale
+}
